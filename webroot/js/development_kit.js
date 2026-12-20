@@ -30,12 +30,12 @@ const developmentResponse = {
     stdout: 'version=v1.0.0 (505-7e3db00-release)',
     stderr: ''
   },
-  'cat /data/adb/treat_wheel/state': {
+  'cat /data/adb/rezygisk/treat_wheel/state': {
     errno: 0,
     stdout: 'disable_revanced_mounts_umount=true\ndisable_denylist_logic_inversion=true\n',
     stderr: ''
   },
-  'cat /data/adb/treat_wheel/status': {
+  'cat /data/adb/rezygisk/treat_wheel/status': {
     errno: 0,
     stdout: 'hiding\n',
     stderr: ''
@@ -71,7 +71,7 @@ export function getDevelopmentExecResponse(command) {
     return developmentResponse['module_lister']
   }
 
-  if (command.startsWith('echo "') && command.includes('/data/adb/treat_wheel/state')) {
+  if (command.startsWith('mkdir -p /data/adb/rezygisk/treat_wheel && echo "') && command.includes('/data/adb/rezygisk/treat_wheel/state')) {
     return { errno: 0, stdout: '', stderr: '' }
   }
 
@@ -79,7 +79,7 @@ export function getDevelopmentExecResponse(command) {
     return { errno: 1, stdout: '', stderr: '' }
   }
 
-  if (command === 'rm -rf /data/adb/treat_wheel/status') {
+  if (command === 'rm -rf /data/adb/rezygisk/treat_wheel/status') {
     return { errno: 0, stdout: '', stderr: '' }
   }
 

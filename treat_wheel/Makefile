@@ -1,58 +1,38 @@
-ROOT_DIR := ..
 include ../common.mk
 
-BUILD_DIR ?= $(ROOT_DIR)/build
+ARCHS = arm64-v8a armeabi-v7a x86 x86_64
+
+CARGO ?= cargo
+CARGO_FLAGS = $(if $(filter release,$(BUILD_TYPE)),--release,)
+PROFILE_DIR = $(if $(filter release,$(BUILD_TYPE)),release,debug)
 
 OBJ_ROOT = $(BUILD_DIR)/obj/$(BUILD_TYPE)/treat_wheel
-OBJ_DIR = $(OBJ_ROOT)/$(ARCH)
+CARGO_TARGET_DIR = $(OBJ_ROOT)/cargo
 
-ifeq ($(BUILD_TYPE),release)
-	TYPE_CFLAGS = -O3 -flto -DNDEBUG
-	TYPE_LDFLAGS = -flto -Wl,--strip-all -Wl,--exclude-libs,ALL -Wl,--as-needed
-else
-	TYPE_CFLAGS = -O0 -g -DDEBUG
-	TYPE_LDFLAGS =
-endif
+RUST_INPUTS = Cargo.toml Cargo.lock build.rs \
+        $(shell find src -type f | sort) \
+        $(shell find .cargo -type f | sort)
 
-TW_CFLAGS = -std=c99 -D_GNU_SOURCE -fPIC -fvisibility=hidden -fvisibility-inlines-hidden \
-            -Wall -Wextra -Wformat                                        \
-            -Wno-unused-function -Wno-unused-parameter                      \
-            -Wno-gnu-zero-variadic-macro-arguments                          \
-            -Wno-gnu-statement-expression-from-macro-expansion              \
-            -Wno-c2x-extensions -Wno-unused-command-line-argument
-
-SRCS_LIB = src/lib/elf_util.c src/lib/hiding.c src/lib/main.c src/lib/rz_daemon.c src/lib/utils.c
-SRCS_CMD = src/cmd/main.c src/cmd/utils.c src/lib/utils.c $(wildcard src/system_properties/src/*.c)
-HEADERS = $(wildcard src/lib/*.h) $(wildcard src/cmd/*.h) $(shell find src/system_properties/include -type f 2>/dev/null)
-
-LIB = $(OBJ_DIR)/treatwheel.so
-CMD = $(OBJ_DIR)/treat-wheel
-
-.PHONY: all arch clean
-
-all:
-	@for arch in $(ARCHS); do                                                                                  \
-		$(MAKE) BUILD_TYPE=$(BUILD_TYPE) BUILD_DIR=$(BUILD_DIR) ARCH=$$arch arch;                             \
-	done
-
+all: $(foreach arch,$(ARCHS),$(OBJ_ROOT)/$(arch)/.rust.done)
 	@mkdir -p $(OBJ_ROOT)
 	@touch $(OBJ_ROOT)/.done
 
-arch: $(LIB) $(CMD)
+$(OBJ_ROOT)/%/.rust.done: $(RUST_INPUTS)
+	@set -e; \
+	case "$*" in \
+		arm64-v8a) cargo_target=aarch64-linux-android; linker_env=CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER; linker_prefix=aarch64-linux-android;; \
+		armeabi-v7a) cargo_target=armv7-linux-androideabi; linker_env=CARGO_TARGET_ARMV7_LINUX_ANDROIDEABI_LINKER; linker_prefix=armv7a-linux-androideabi;; \
+		x86) cargo_target=i686-linux-android; linker_env=CARGO_TARGET_I686_LINUX_ANDROID_LINKER; linker_prefix=i686-linux-android;; \
+		x86_64) cargo_target=x86_64-linux-android; linker_env=CARGO_TARGET_X86_64_LINUX_ANDROID_LINKER; linker_prefix=x86_64-linux-android;; \
+		*) echo "Unsupported architecture: $*"; exit 1;; \
+	esac; \
+	linker="$(TOOLCHAIN)/bin/$${linker_prefix}$(API_LEVEL)-clang"; \
+	echo "Building Treat Wheel (Rust) for $* ($$cargo_target)"; \
+	env CARGO_TARGET_DIR="$(CARGO_TARGET_DIR)" "$$linker_env=$$linker" \
+		$(CARGO) build --offline --target "$$cargo_target" $(CARGO_FLAGS); \
+	mkdir -p "$(OBJ_ROOT)/$*"; \
+	cp "$(CARGO_TARGET_DIR)/$$cargo_target/$(PROFILE_DIR)/libtreatwheel.so" "$(OBJ_ROOT)/$*/treatwheel.so"; \
+	cp "$(CARGO_TARGET_DIR)/$$cargo_target/$(PROFILE_DIR)/treat-wheel" "$(OBJ_ROOT)/$*/treat-wheel"; \
+	touch "$(OBJ_ROOT)/$*/.rust.done"
 
-clean:
-	rm -rf $(BUILD_DIR)/obj/$(BUILD_TYPE)/treat_wheel
-
-$(LIB): $(SRCS_LIB) $(HEADERS)
-	@mkdir -p $(dir $@)
-	$(CC_ARCH) $(NDK_CFLAGS) $(TW_CFLAGS) $(TYPE_CFLAGS) -DIS_ZYGISK_LIB \
-		$(SRCS_LIB) -llog -nostartfiles -shared -Wl,-soname,treatwheel.so \
-		$(TYPE_LDFLAGS) -o $@
-	$(STRIP) --strip-all $@
-
-$(CMD): $(SRCS_CMD) $(HEADERS)
-	@mkdir -p $(dir $@)
-	$(CC_ARCH) $(NDK_CFLAGS) $(TW_CFLAGS) $(TYPE_CFLAGS) -DIS_CMD \
-		-Isrc/system_properties/include -DUTILS_NO_SSL \
-		$(SRCS_CMD) -llog $(TYPE_LDFLAGS) -o $@
-	$(STRIP) --strip-all $@
+.PHONY: all

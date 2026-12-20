@@ -4,8 +4,8 @@ import { whichCurrentPage } from '../navbar.js'
 import { getStrings } from '../pageLoader.js'
 import utils from '../utils.js'
 
-const STATE_PATH = '/data/adb/treat_wheel/state'
-const STATUS_PATH = '/data/adb/treat_wheel/status'
+const STATE_PATH = '/data/adb/rezygisk/treat_wheel/state'
+const STATUS_PATH = '/data/adb/rezygisk/treat_wheel/status'
 
 const HidingState = {
   isIgnoring: false,
@@ -77,7 +77,7 @@ function _serializeState() {
 }
 
 async function _writeState() {
-  const result = await exec(`echo "${_serializeState()}" > ${STATE_PATH}`)
+  const result = await exec(`mkdir -p /data/adb/rezygisk/treat_wheel && echo "${_serializeState()}" > ${STATE_PATH}`)
   if (result.errno !== 0) toast('Error saving Treat Wheel state!')
 }
 

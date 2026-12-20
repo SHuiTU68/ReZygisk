@@ -236,13 +236,18 @@ if [ "$HUAWEI_MAPLE_ENABLED" == "1" ]; then
 fi
 
 ui_print "- Initializing Treat Wheel state"
-mkdir -p /data/adb/treat_wheel
-touch /data/adb/treat_wheel/state
+mkdir -p /data/adb/rezygisk/treat_wheel
+if [ -f /data/adb/treat_wheel/state ] && [ ! -f /data/adb/rezygisk/treat_wheel/state ]; then
+  mv -f /data/adb/treat_wheel/state /data/adb/rezygisk/treat_wheel/state
+fi
+rm -rf /data/adb/treat_wheel
+touch /data/adb/rezygisk/treat_wheel/state
+chmod 644 /data/adb/rezygisk/treat_wheel/state
 
-if ! grep -q "^disable_revanced_mounts_umount=" /data/adb/treat_wheel/state; then
-  echo "disable_revanced_mounts_umount=true" >> /data/adb/treat_wheel/state
+if ! grep -q "^disable_revanced_mounts_umount=" /data/adb/rezygisk/treat_wheel/state; then
+  echo "disable_revanced_mounts_umount=true" >> /data/adb/rezygisk/treat_wheel/state
 fi
 
-if ! grep -q "^disable_denylist_logic_inversion=" /data/adb/treat_wheel/state; then
-  echo "disable_denylist_logic_inversion=true" >> /data/adb/treat_wheel/state
+if ! grep -q "^disable_denylist_logic_inversion=" /data/adb/rezygisk/treat_wheel/state; then
+  echo "disable_denylist_logic_inversion=true" >> /data/adb/rezygisk/treat_wheel/state
 fi

@@ -37,13 +37,23 @@ create_sys_perm() {
 }
 
 export TMP_PATH=/data/adb/rezygisk
+TW_STATE_BACKUP=/data/adb/.rezygisk_treat_wheel_state
+if [ -f "$TMP_PATH/treat_wheel/state" ]; then
+  cp -f "$TMP_PATH/treat_wheel/state" "$TW_STATE_BACKUP"
+fi
+
 rm -rf "$TMP_PATH"
 
 create_sys_perm $TMP_PATH
 
-mkdir -p /data/adb/treat_wheel
-touch /data/adb/treat_wheel/state
-rm -f /data/adb/treat_wheel/status
+mkdir -p "$TMP_PATH/treat_wheel"
+if [ -f "$TW_STATE_BACKUP" ]; then
+  mv -f "$TW_STATE_BACKUP" "$TMP_PATH/treat_wheel/state"
+else
+  touch "$TMP_PATH/treat_wheel/state"
+fi
+chmod 644 "$TMP_PATH/treat_wheel/state"
+rm -f "$TMP_PATH/treat_wheel/status"
 
 # INFO: We need to cleanup the module.prop to its default state before ReZygisk writes to it
 #         so that it never duplicates the module status in there.

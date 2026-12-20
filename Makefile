@@ -32,7 +32,9 @@ ZYGISKD_INPUTS = common.mk zygiskd/Makefile \
         $(shell find zygiskd/src -type f | sort)
 
 TREAT_WHEEL_INPUTS = common.mk treat_wheel/Makefile treat_wheel/module.prop \
-        $(shell find treat_wheel/src -type f | sort)
+        treat_wheel/Cargo.toml treat_wheel/Cargo.lock treat_wheel/build.rs \
+        $(shell find treat_wheel/src -type f | sort) \
+        $(shell find treat_wheel/.cargo -type f | sort)
 
 MODULE_INPUTS = scripts/sign.py \
         $(shell find module/src -type f | sort) \
