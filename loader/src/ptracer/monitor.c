@@ -7,6 +7,7 @@
 #include <sys/epoll.h>
 #include <sys/signalfd.h>
 #include <sys/socket.h>
+#include <sys/system_properties.h>
 #include <sys/un.h>
 #include <sys/wait.h>
 
@@ -41,6 +42,8 @@ enum ptracer_tracing_state {
 };
 
 enum ptracer_tracing_state tracing_state = TRACING;
+static bool auto_stealth_stopped = false;
+static bool stealth_detached = false;
 
 struct rezygiskd_status {
   bool supported;
@@ -102,10 +105,33 @@ void monitor_events_stop() {
   monitor_events_running = false;
 }
 
+static void check_stealth_init_detach() {
+  if (tracing_state != TRACING || auto_stealth_stopped) return;
+
+  char boot_completed[PROP_VALUE_MAX] = { 0 };
+  if (__system_property_get("sys.boot_completed", boot_completed) <= 0 ||
+      strcmp(boot_completed, "1") != 0) {
+    return;
+  }
+
+  LOGI("Boot completed, detaching from init to avoid ptrace exposure");
+
+  auto_stealth_stopped = true;
+  stealth_detached = true;
+  tracing_state = STOPPING;
+  monitor_stop_reason = "boot completed";
+
+  if (ptrace(PTRACE_INTERRUPT, 1, 0, 0) == -1) {
+    PLOGE("failed to detach init after boot");
+  }
+
+  update_status(NULL);
+}
+
 void monitor_events_loop() {
   struct epoll_event events[2];
   while (monitor_events_running) {
-    int nfds = epoll_wait(monitor_epoll_fd, events, 2, -1);
+    int nfds = epoll_wait(monitor_epoll_fd, events, 2, 500);
     if (nfds == -1 && errno != EINTR) {
       PLOGE("epoll_wait");
 
@@ -127,6 +153,8 @@ void monitor_events_loop() {
 
       if (!monitor_events_running) break;
     }
+
+    check_stealth_init_detach();
   }
 
   if (monitor_epoll_fd >= 0) close(monitor_epoll_fd);
@@ -233,13 +261,17 @@ void rezygiskd_listener_callback() {
         if (tracing_state == STOPPING) {
           LOGI("Continue tracing init");
 
+          stealth_detached = false;
           tracing_state = TRACING;
+          monitor_stop_reason = NULL;
         } else if (tracing_state == STOPPED) {
           LOGI("Start tracing init");
 
           ptrace(PTRACE_SEIZE, 1, 0, PTRACE_O_TRACEFORK);
 
+          stealth_detached = false;
           tracing_state = TRACING;
+          monitor_stop_reason = NULL;
         }
 
         update_status(NULL);
@@ -646,6 +678,8 @@ void sigchld_listener_callback() {
 
           LOGI("Stopped tracing init");
 
+          update_status(NULL);
+
           continue;
         }
 
@@ -827,7 +861,7 @@ static char post_section[1024];
   if (status ## suffix.supported) {                                                  \
     strcat(status_text, ", ReZygisk " # suffix "-bit: ");                            \
                                                                                      \
-    if (tracing_state != TRACING) strcat(status_text, "❌");                         \
+    if (tracing_state != TRACING && !stealth_detached) strcat(status_text, "❌");    \
     else if (status ## suffix.zygote_injected && status ## suffix.daemon_running)    \
       strcat(status_text, "✅");                                                     \
     else strcat(status_text, "⚠️");                                                  \
@@ -867,7 +901,7 @@ static bool update_status(const char *message) {
     }
     case STOPPING: [[fallthrough]];
     case STOPPED: {
-      strcat(status_text, "⛔");
+      strcat(status_text, stealth_detached ? "✅" : "⛔");
 
       break;
     }

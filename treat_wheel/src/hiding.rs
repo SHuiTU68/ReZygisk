@@ -432,6 +432,7 @@ pub fn do_denylist_logic_inversion(flags: u32) -> bool {
     true
 }
 
+#[derive(Clone, Copy)]
 #[repr(C)]
 struct AtExitEntry {
     func_ptr: *mut c_void,
@@ -523,8 +524,14 @@ pub fn do_atexit_hiding() -> bool {
     unsafe {
         libc::pthread_mutex_lock(atexit_lock);
 
-        set_writable(atexit_array, true, 0, (*atexit_array).size_, pagesize);
+        if (*atexit_array).array_.is_null() {
+            libc::pthread_mutex_unlock(atexit_lock);
+            return false;
+        }
+
         let old_size = (*atexit_array).size_;
+        let capacity = (*atexit_array).capacity_.max(old_size);
+        set_writable(atexit_array, true, 0, capacity, pagesize);
 
         sys::logd(format!(
             "AH: Found atexit array at {:p} with size {} and capacity {}",
@@ -533,73 +540,38 @@ pub fn do_atexit_hiding() -> bool {
             (*atexit_array).capacity_
         ));
 
-        let mut libart_block_i = 0usize;
-        let mut libart_block_candidate_entries = 0usize;
-
-        for i in (1..=(*atexit_array).size_).rev() {
-            let entry = &*(*atexit_array).array_.add(i - 1);
+        let mut new_size = 0usize;
+        for read_idx in 0..old_size {
+            let entry = *(*atexit_array).array_.add(read_idx);
             if entry.func_ptr.is_null() {
                 continue;
             }
 
-            match dladdr_name(entry.func_ptr as usize) {
-                Some(name) if name.contains("libart.so") => {
-                    sys::logd(format!("AH: Found libart entry at index {}.", i - 1));
-                    if libart_block_i == 0 {
-                        libart_block_i = i - 1;
-                    }
-                    libart_block_candidate_entries += 1;
-                    if libart_block_candidate_entries >= 5 {
-                        sys::logd(format!(
-                            "AH: Found 5 consecutive libart entries, stopping at index {}.",
-                            i - 1
-                        ));
-                        break;
-                    }
-                    continue;
-                }
-                _ => {
-                    libart_block_i = 0;
-                    libart_block_candidate_entries = 0;
-                }
+            if new_size != read_idx {
+                *(*atexit_array).array_.add(new_size) = entry;
             }
+            new_size += 1;
         }
 
-        if libart_block_i == 0 {
-            sys::loge("AH: Failed to find a contiguous block of libart entries, skipping.");
-            set_writable(atexit_array, false, 0, (*atexit_array).size_, pagesize);
-            libc::pthread_mutex_unlock(atexit_lock);
-            return false;
-        }
-
-        let mut i = libart_block_i as isize;
-        let mut new_size = (*atexit_array).size_;
-        while i < new_size as isize && i >= 0 {
-            let idx = i as usize;
-            let entry = &mut *(*atexit_array).array_.add(idx);
-            if entry.func_ptr.is_null() {
-                if idx + 1 < new_size {
-                    std::ptr::copy(
-                        (*atexit_array).array_.add(idx + 1),
-                        (*atexit_array).array_.add(idx),
-                        new_size - idx - 1,
-                    );
-                }
-                new_size -= 1;
-                (*atexit_array).total_appends_ = (*atexit_array).total_appends_.saturating_sub(1);
-                (*atexit_array).extracted_count_ =
-                    (*atexit_array).extracted_count_.saturating_sub(1);
-
-                sys::logd(format!(
-                    "AH: Removed atexit entry at index {idx}, new size is {new_size}"
-                ));
-
-                i -= 1;
+        if new_size != old_size {
+            for idx in new_size..old_size {
+                *(*atexit_array).array_.add(idx) = AtExitEntry {
+                    func_ptr: std::ptr::null_mut(),
+                    arg: std::ptr::null_mut(),
+                    dso_handle: std::ptr::null_mut(),
+                };
             }
-            i += 1;
-        }
 
-        (*atexit_array).size_ = new_size;
+            let removed = old_size - new_size;
+            (*atexit_array).size_ = new_size;
+            (*atexit_array).extracted_count_ = 0;
+            (*atexit_array).total_appends_ =
+                (*atexit_array).total_appends_.saturating_sub(removed as u64);
+
+            sys::logd(format!(
+                "AH: Compacted atexit table from {old_size} to {new_size} entries, removed {removed} cleared entries"
+            ));
+        }
 
         let old_bytes = page_end(old_size * std::mem::size_of::<AtExitEntry>(), pagesize);
         let new_bytes = page_end(new_size * std::mem::size_of::<AtExitEntry>(), pagesize);
@@ -611,7 +583,7 @@ pub fn do_atexit_hiding() -> bool {
             );
         }
 
-        set_writable(atexit_array, false, 0, (*atexit_array).size_, pagesize);
+        set_writable(atexit_array, false, 0, capacity, pagesize);
         libc::pthread_mutex_unlock(atexit_lock);
     }
 
