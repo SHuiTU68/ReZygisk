@@ -35,4 +35,8 @@ if [ "$(which magisk)" ]; then
   done
 fi
 
+if [ -x "$MODDIR/treat_wheel/cmd/treat-wheel" ]; then
+  "$MODDIR/treat_wheel/cmd/treat-wheel" &
+fi
+
 exit 0

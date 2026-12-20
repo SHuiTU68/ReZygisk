@@ -5,6 +5,8 @@ set -e
 export TMP_PATH=/data/adb/rezygisk
 rm -rf "$TMP_PATH"
 
+rm -rf /data/adb/treat_wheel
+
 rm -f /data/adb/service.d/rezygisk.sh
 
 # INFO: Only removes if dir is empty

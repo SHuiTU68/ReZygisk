@@ -30,6 +30,16 @@ const developmentResponse = {
     stdout: 'version=v1.0.0 (505-7e3db00-release)',
     stderr: ''
   },
+  'cat /data/adb/treat_wheel/state': {
+    errno: 0,
+    stdout: 'disable_revanced_mounts_umount=true\ndisable_denylist_logic_inversion=true\n',
+    stderr: ''
+  },
+  'cat /data/adb/treat_wheel/status': {
+    errno: 0,
+    stdout: 'hiding\n',
+    stderr: ''
+  },
   '/system/bin/uname -r': {
     errno: 0,
     stdout: '4.19.325-DeepMoonX-d8a7145-128',
@@ -59,6 +69,18 @@ export function getDevelopmentExecResponse(command) {
 
   if (command.includes('printf % ; if test -f')) {
     return developmentResponse['module_lister']
+  }
+
+  if (command.startsWith('echo "') && command.includes('/data/adb/treat_wheel/state')) {
+    return { errno: 0, stdout: '', stderr: '' }
+  }
+
+  if (command === 'test -f /data/adb/modules/rezygisk/disable') {
+    return { errno: 1, stdout: '', stderr: '' }
+  }
+
+  if (command === 'rm -rf /data/adb/treat_wheel/status') {
+    return { errno: 0, stdout: '', stderr: '' }
   }
 
   return { errno: -1, stdout: '', stderr: 'Command not found in development response' }

@@ -93,6 +93,12 @@ if [ "$KSU" ]; then
 fi
 
 ui_print "- Extracting module files"
+
+if [ -d "/data/adb/modules/treat_wheel" ] || [ -d "/data/adb/modules_update/treat_wheel" ]; then
+  ui_print "- Removing standalone Treat Wheel module (now integrated into ReZygisk)"
+  rm -rf /data/adb/modules/treat_wheel /data/adb/modules_update/treat_wheel
+fi
+
 extract "$ZIPFILE" 'module.prop'     "$MODPATH"
 extract "$ZIPFILE" 'post-fs-data.sh' "$MODPATH"
 extract "$ZIPFILE" 'service.sh'      "$MODPATH"
@@ -145,6 +151,9 @@ if [ "$SUPPORTS_64BIT" = true ]; then
   mkdir "$MODPATH/lib64"
 fi
 
+mkdir -p "$MODPATH/treat_wheel/zygisk" "$MODPATH/treat_wheel/cmd"
+extract "$ZIPFILE" 'treat_wheel/module.prop' "$MODPATH/treat_wheel" true
+
 if [ "$ARCH" = "x86" ] || [ "$ARCH" = "x64" ]; then
   if [ "$SUPPORTS_32BIT" = true ]; then
     ui_print "- Extracting x86 libraries"
@@ -155,6 +164,7 @@ if [ "$ARCH" = "x86" ] || [ "$ARCH" = "x64" ]; then
     mv "$MODPATH/bin/libzygisk_ptrace.so" "$MODPATH/bin/zygisk-ptrace32"
 
     extract "$ZIPFILE" 'machikado.x86' "$MODPATH" true
+    extract "$ZIPFILE" 'treat_wheel/zygisk/x86.so' "$MODPATH/treat_wheel/zygisk" true
   fi
 
   if [ "$SUPPORTS_64BIT" = true ]; then
@@ -166,6 +176,13 @@ if [ "$ARCH" = "x86" ] || [ "$ARCH" = "x64" ]; then
     mv "$MODPATH/bin/libzygisk_ptrace.so" "$MODPATH/bin/zygisk-ptrace64"
 
     extract "$ZIPFILE" 'machikado.x86_64' "$MODPATH" true
+    extract "$ZIPFILE" 'treat_wheel/zygisk/x86_64.so' "$MODPATH/treat_wheel/zygisk" true
+  fi
+
+  if [ "$ARCH" = "x86" ]; then
+    extract "$ZIPFILE" 'treat_wheel/cmd/x86/treat-wheel' "$MODPATH/treat_wheel/cmd" true
+  else
+    extract "$ZIPFILE" 'treat_wheel/cmd/x86_64/treat-wheel' "$MODPATH/treat_wheel/cmd" true
   fi
 else
   if [ "$SUPPORTS_32BIT" = true ]; then
@@ -177,6 +194,7 @@ else
     mv "$MODPATH/bin/libzygisk_ptrace.so" "$MODPATH/bin/zygisk-ptrace32"
 
     extract "$ZIPFILE" 'machikado.arm' "$MODPATH" true
+    extract "$ZIPFILE" 'treat_wheel/zygisk/armeabi-v7a.so' "$MODPATH/treat_wheel/zygisk" true
   fi
 
   if [ "$SUPPORTS_64BIT" = true ]; then
@@ -188,11 +206,19 @@ else
     mv "$MODPATH/bin/libzygisk_ptrace.so" "$MODPATH/bin/zygisk-ptrace64"
 
     extract "$ZIPFILE" 'machikado.arm64' "$MODPATH" true
+    extract "$ZIPFILE" 'treat_wheel/zygisk/arm64-v8a.so' "$MODPATH/treat_wheel/zygisk" true
+  fi
+
+  if [ "$ARCH" = "arm" ]; then
+    extract "$ZIPFILE" 'treat_wheel/cmd/armeabi-v7a/treat-wheel' "$MODPATH/treat_wheel/cmd" true
+  else
+    extract "$ZIPFILE" 'treat_wheel/cmd/arm64-v8a/treat-wheel' "$MODPATH/treat_wheel/cmd" true
   fi
 fi
 
 ui_print "- Setting permissions"
 set_perm_recursive "$MODPATH/bin" 0 0 0755 0755
+set_perm_recursive "$MODPATH/treat_wheel" 0 0 0755 0755
 
 if [ "$SUPPORTS_32BIT" = true ]; then
   set_perm_recursive "$MODPATH/lib" 0 0 0755 0644 u:object_r:system_lib_file:s0
@@ -207,4 +233,16 @@ HUAWEI_MAPLE_ENABLED=$(grep_prop ro.maple.enable)
 if [ "$HUAWEI_MAPLE_ENABLED" == "1" ]; then
   ui_print "- Add ro.maple.enable=0"
   echo "ro.maple.enable=0" >>"$MODPATH/system.prop"
+fi
+
+ui_print "- Initializing Treat Wheel state"
+mkdir -p /data/adb/treat_wheel
+touch /data/adb/treat_wheel/state
+
+if ! grep -q "^disable_revanced_mounts_umount=" /data/adb/treat_wheel/state; then
+  echo "disable_revanced_mounts_umount=true" >> /data/adb/treat_wheel/state
+fi
+
+if ! grep -q "^disable_denylist_logic_inversion=" /data/adb/treat_wheel/state; then
+  echo "disable_denylist_logic_inversion=true" >> /data/adb/treat_wheel/state
 fi

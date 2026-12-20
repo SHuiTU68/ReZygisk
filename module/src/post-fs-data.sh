@@ -41,6 +41,10 @@ rm -rf "$TMP_PATH"
 
 create_sys_perm $TMP_PATH
 
+mkdir -p /data/adb/treat_wheel
+touch /data/adb/treat_wheel/state
+rm -f /data/adb/treat_wheel/status
+
 # INFO: We need to cleanup the module.prop to its default state before ReZygisk writes to it
 #         so that it never duplicates the module status in there.
 cp "$MODDIR/module.prop.bak" "$MODDIR/module.prop"

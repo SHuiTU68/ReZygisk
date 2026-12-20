@@ -22,6 +22,7 @@ endif
 
 LOADER_DONE = $(OBJ_DIR)/loader/.done
 ZYGISKD_DONE = $(OBJ_DIR)/zygiskd/.done
+TREAT_WHEEL_DONE = $(OBJ_DIR)/treat_wheel/.done
 MODULE_DONE = $(BUILD_DIR)/module-$(BUILD_TYPE).done
 
 LOADER_INPUTS = common.mk loader/Makefile \
@@ -29,6 +30,9 @@ LOADER_INPUTS = common.mk loader/Makefile \
 
 ZYGISKD_INPUTS = common.mk zygiskd/Makefile \
         $(shell find zygiskd/src -type f | sort)
+
+TREAT_WHEEL_INPUTS = common.mk treat_wheel/Makefile treat_wheel/module.prop \
+        $(shell find treat_wheel/src -type f | sort)
 
 MODULE_INPUTS = scripts/sign.py \
         $(shell find module/src -type f | sort) \
@@ -60,7 +64,12 @@ $(ZYGISKD_DONE): $(ZYGISKD_INPUTS)
 	@mkdir -p $(dir $@)
 	@touch $@
 
-$(MODULE_DONE): $(LOADER_DONE) $(ZYGISKD_DONE) $(MODULE_INPUTS)
+$(TREAT_WHEEL_DONE): $(TREAT_WHEEL_INPUTS)
+	$(MAKE) -C treat_wheel BUILD_TYPE=$(BUILD_TYPE) BUILD_DIR=$(BUILD_DIR) ZKSU_VERSION=$(ZKSU_VERSION)
+	@mkdir -p $(dir $@)
+	@touch $@
+
+$(MODULE_DONE): $(LOADER_DONE) $(ZYGISKD_DONE) $(TREAT_WHEEL_DONE) $(MODULE_INPUTS)
 
 	@rm -rf $(MODULE_OUT)
 	@mkdir -p $(MODULE_OUT)/META-INF/com/google/android
@@ -97,6 +106,15 @@ $(MODULE_DONE): $(LOADER_DONE) $(ZYGISKD_DONE) $(MODULE_INPUTS)
 		cp $(OBJ_DIR)/zygiskd/$$arch/zygiskd $(MODULE_OUT)/bin/$$arch/zygiskd;                                 \
 		cp $(OBJ_DIR)/loader/$$arch/stripped/libzygisk.so $(MODULE_OUT)/lib/$$arch/libzygisk.so;               \
 		cp $(OBJ_DIR)/loader/$$arch/stripped/libzygisk_ptrace.so $(MODULE_OUT)/lib/$$arch/libzygisk_ptrace.so; \
+	done
+
+	@echo "Copying Treat Wheel..."
+	@mkdir -p $(MODULE_OUT)/treat_wheel/zygisk
+	@cp treat_wheel/module.prop $(MODULE_OUT)/treat_wheel/module.prop
+	@for arch in $(ARCHS); do                                                 \
+		mkdir -p $(MODULE_OUT)/treat_wheel/cmd/$$arch;                        \
+		cp $(OBJ_DIR)/treat_wheel/$$arch/treatwheel.so $(MODULE_OUT)/treat_wheel/zygisk/$$arch.so; \
+		cp $(OBJ_DIR)/treat_wheel/$$arch/treat-wheel $(MODULE_OUT)/treat_wheel/cmd/$$arch/treat-wheel; \
 	done
 
 	@echo "Copying webroot..."

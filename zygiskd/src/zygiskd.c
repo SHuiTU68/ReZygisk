@@ -144,6 +144,36 @@ static void load_modules(struct Context *restrict context) {
   }
 
   closedir(dir);
+
+  /* INFO: Treat Wheel is integrated into ReZygisk and loaded as a built-in module */
+  char tw_path[PATH_MAX];
+  snprintf(tw_path, sizeof(tw_path), PATH_MODULES_DIR "/rezygisk/treat_wheel/zygisk/" ARCH_STR ".so");
+
+  if (access(tw_path, R_OK) == 0) {
+    int lib_fd = open(tw_path, O_RDONLY | O_CLOEXEC);
+    if (lib_fd == -1) {
+      LOGE("Failed loading built-in Treat Wheel module");
+    } else {
+      struct Module *tmp_modules = realloc(context->modules, (context->len + 1) * sizeof(struct Module));
+      if (tmp_modules == NULL) {
+        LOGE("Failed reallocating memory for built-in Treat Wheel module.");
+
+        close(lib_fd);
+      } else {
+        context->modules = tmp_modules;
+        context->modules[context->len].name = strdup("rezygisk/treat_wheel");
+        if (context->modules[context->len].name == NULL) {
+          LOGE("Failed to strdup for built-in Treat Wheel module: %s", strerror(errno));
+
+          close(lib_fd);
+        } else {
+          context->modules[context->len].lib_fd = lib_fd;
+          context->modules[context->len].companion = -1;
+          context->len++;
+        }
+      }
+    }
+  }
 }
 
 static void free_modules(struct Context *restrict context) {
@@ -264,6 +294,10 @@ static int spawn_companion(char *restrict argv[], char *restrict name, int lib_f
 
   char process_name[256];
   snprintf(process_name, sizeof(process_name), "%s-%s", nice_name, name);
+
+  for (char *p = process_name; *p != '\0'; p++) {
+    if (*p == '/') *p = '-';
+  }
 
   char companion_fd_str[32];
   snprintf(companion_fd_str, sizeof(companion_fd_str), "%d", companion_fd);
