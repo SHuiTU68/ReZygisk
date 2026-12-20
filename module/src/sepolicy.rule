@@ -27,3 +27,7 @@ allow zygote system_lib_file file execmod
 
 # INFO: Needed for Treat Wheel's companion socket
 allow * zygote unix_stream_socket { write read }
+
+# INFO: Allow init and its pre-exec children to send lifecycle datagrams
+# to the monitor's init bridge abstract socket
+allow init init unix_dgram_socket sendto

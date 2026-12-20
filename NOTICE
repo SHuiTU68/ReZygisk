@@ -4,5 +4,11 @@ Copyright (C) 2026 The PerformanC Organization
 Includes Treat Wheel (integrated copy)
 Copyright (C) 2026 ThePedroo
 
+Includes a custom in-process ELF linker and resident init lifecycle bridge
+adapted from NyaZygisk (https://github.com/HSSkyBoy/NyaZygisk),
+licensed under the GNU General Public License v3.0 or later.
+NyaZygisk is a fork of NeoZygisk (https://github.com/JingMatrix/NeoZygisk).
+The init bridge wire protocol design originates from XiaoTong6666/NeoZygisk.
+
 This product is licensed under the GNU Affero General Public License v3.0 or later.
 See LICENSE file for the full license text.

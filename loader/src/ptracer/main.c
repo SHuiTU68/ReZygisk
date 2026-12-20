@@ -3,6 +3,7 @@
 #include <string.h>
 
 #include "daemon.h"
+#include "init_agent.h"
 #include "monitor.h"
 
 int main(int argc, char **argv) {
@@ -10,6 +11,12 @@ int main(int argc, char **argv) {
 
   if (argc >= 2 && strcmp(argv[1], "monitor") == 0) {
     init_monitor();
+
+    return 0;
+  } else if (argc >= 4 && strcmp(argv[1], "init-agent") == 0) {
+    if (!inject_init_bridge(argv[2], argv[3])) {
+      return 1;
+    }
 
     return 0;
   } else if (argc >= 3 && strcmp(argv[1], "trace") == 0) {
@@ -106,6 +113,7 @@ int main(int argc, char **argv) {
     printf(
       "Available commands:\n"
       " - monitor\n"
+      " - init-agent <bridge_lib> <workdir>\n"
       " - trace <pid> [--restart]\n"
       " - ctl <start|stop|exit>\n"
       " - version: Shows the version of ReZygisk.\n"

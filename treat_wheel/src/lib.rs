@@ -42,18 +42,8 @@ unsafe extern "C" fn my_munmap_prepare(
     if addr == g.rz_base {
         sys::logd("munmap: found ReZygisk's library");
 
-        let deny_hide = (g.state.is_ignoring)
-            || (((g.flags & PROCESS_ON_DENYLIST) == PROCESS_ON_DENYLIST
-                && g.state.disable_denylist_logic_inversion)
-                || ((g.flags & PROCESS_ON_DENYLIST) != PROCESS_ON_DENYLIST
-                    && !g.state.disable_denylist_logic_inversion));
-
-        if deny_hide {
-            if g.state.is_ignoring {
-                sys::logd("Module is set to be ignoring, nothing to do in deconstruction.");
-            } else {
-                sys::logd("Process not on denylist, nothing to do in deconstruction.");
-            }
+        if g.state.is_ignoring {
+            sys::logd("Module is set to be ignoring, nothing to do in deconstruction.");
         } else if !g.state.disable_module_loading_traces_hiding {
             hiding::do_atexit_hiding();
         }

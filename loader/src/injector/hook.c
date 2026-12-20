@@ -18,6 +18,7 @@
 #include <unistd.h>
 
 #include <csoloader.h>
+#include "custom_linker.h"
 #include <plti.h>
 
 #include "daemon.h"
@@ -1194,8 +1195,13 @@ static bool load_modules_only(void) {
 
   for (size_t i = 0; i < ms.modules_count; i++) {
     const char *lib_path = ms.modules[i];
+    struct rezygisk_module *mod = &zygisk_modules[zygisk_module_length];
+    memset(mod, 0, sizeof(*mod));
 
-    if (!csoloader_load(&zygisk_modules[zygisk_module_length].lib, lib_path)) {
+    void *custom_handle = NULL;
+    bool custom_loaded = rz_custom_linker_load_file(lib_path, &custom_handle, NULL);
+
+    if (!custom_loaded && !csoloader_load(&mod->lib, lib_path)) {
       LOGE("Failed to load module [%s]", lib_path);
 
       /* INFO: In case a module failed to load, update the list of available modules
@@ -1208,25 +1214,41 @@ static bool load_modules_only(void) {
       continue;
     }
 
+    if (custom_loaded) {
+      LOGD("Module [%s] loaded via custom linker", lib_path);
+      mod->custom_handle = custom_handle;
+    }
+
     struct stat st;
     if (stat(lib_path, &st) != 0) {
       PLOGE("Failed to stat module [%s]", lib_path);
 
-      csoloader_unload(&zygisk_modules[zygisk_module_length].lib);
+      if (mod->custom_handle) {
+        rz_custom_linker_unload(mod->custom_handle);
+        mod->custom_handle = NULL;
+      } else {
+        csoloader_unload(&mod->lib);
+      }
 
       rezygiskd_remove_module(i);
 
       continue;
     }
 
-    zygisk_modules[zygisk_module_length].dev = st.st_dev;
-    zygisk_modules[zygisk_module_length].ino = st.st_ino;
+    mod->dev = st.st_dev;
+    mod->ino = st.st_ino;
 
-    void *entry = csoloader_get_symbol(&zygisk_modules[zygisk_module_length].lib, "zygisk_module_entry");
+    void *entry = mod->custom_handle ? rz_custom_linker_symbol(mod->custom_handle, "zygisk_module_entry")
+                                     : csoloader_get_symbol(&mod->lib, "zygisk_module_entry");
     if (!entry) {
       LOGE("Failed to find entry point in module [%s]", lib_path);
 
-      csoloader_unload(&zygisk_modules[zygisk_module_length].lib);
+      if (mod->custom_handle) {
+        rz_custom_linker_unload(mod->custom_handle);
+        mod->custom_handle = NULL;
+      } else {
+        csoloader_unload(&mod->lib);
+      }
 
       rezygiskd_remove_module(i);
 
@@ -1268,9 +1290,27 @@ static void rz_run_modules_post(struct zygisk_context *ctx) {
     else if (FLAG_GET(ctx, SERVER_FORK_AND_SPECIALIZE)) rz_module_call_post_server_specialize(m, ctx->args.server);
 
     if (!m->unload) {
-      LOGD("Abandoning module library at %p", &m->lib);
+      if (m->custom_handle) {
+        LOGD("Leaving custom-linked module mapped at %p", m->custom_handle);
+        m->custom_handle = NULL;
+      } else {
+        LOGD("Abandoning module library at %p", &m->lib);
 
-      csoloader_abandon(&m->lib);
+        csoloader_abandon(&m->lib);
+      }
+
+      continue;
+    }
+
+    if (m->custom_handle) {
+      if (!rz_custom_linker_unload(m->custom_handle)) {
+        LOGE("Failed to unload custom-linked module library");
+
+        continue;
+      }
+
+      m->custom_handle = NULL;
+      modules_unloaded++;
 
       continue;
     }

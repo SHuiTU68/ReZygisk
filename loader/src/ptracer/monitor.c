@@ -2,11 +2,13 @@
 #include <string.h>
 #include <time.h>
 #include <errno.h>
+#include <fcntl.h>
 
 #include <unistd.h>
 #include <sys/epoll.h>
 #include <sys/signalfd.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/system_properties.h>
 #include <sys/un.h>
 #include <sys/wait.h>
@@ -18,6 +20,21 @@
 #include "monitor.h"
 
 #define SOCKET_NAME "init_monitor"
+
+#define INIT_BRIDGE_WORKDIR "/data/adb/rezygisk"
+#define INIT_EVENT_MAGIC 0x53424556U
+#define INIT_EVENT_VERSION 1
+#define INIT_EVENT_BEFORE_EXEC 1
+#define INIT_ABSTRACT_NAME_LEN 23
+
+struct init_bridge_event {
+  uint32_t magic;
+  uint16_t version;
+  uint16_t kind;
+  int32_t pid;
+  int32_t status;
+  char path[128];
+} __attribute__((packed));
 
 #define STOPPED_WITH(sig, event) (WIFSTOPPED(sigchld_status) && (sigchld_status >> 8 == ((sig) | ((event) << 8))))
 
@@ -44,6 +61,21 @@ enum ptracer_tracing_state {
 enum ptracer_tracing_state tracing_state = TRACING;
 static bool auto_stealth_stopped = false;
 static bool stealth_detached = false;
+static bool init_bridge_active = false;
+static bool init_traced = false;
+static int init_bridge_fd = -1;
+static struct timespec monitor_started_at = { 0 };
+
+static void halt_tracing(const char *reason) {
+  tracing_state = STOPPING;
+  monitor_stop_reason = reason;
+
+  if (init_bridge_active) {
+    tracing_state = STOPPED;
+  } else if (init_traced) {
+    ptrace(PTRACE_INTERRUPT, 1, 0, 0);
+  }
+}
 
 struct rezygiskd_status {
   bool supported;
@@ -106,20 +138,26 @@ void monitor_events_stop() {
 }
 
 static void check_stealth_init_detach() {
-  if (tracing_state != TRACING || auto_stealth_stopped) return;
+  if (init_bridge_active || tracing_state != TRACING || auto_stealth_stopped) return;
 
   char boot_completed[PROP_VALUE_MAX] = { 0 };
-  if (__system_property_get("sys.boot_completed", boot_completed) <= 0 ||
-      strcmp(boot_completed, "1") != 0) {
-    return;
-  }
+  bool boot_done = __system_property_get("sys.boot_completed", boot_completed) > 0 &&
+                   strcmp(boot_completed, "1") == 0;
+  if (!boot_done) {
+    /* INFO: Fallback in case the boot property is not observable from the monitor domain. */
+    struct timespec now;
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    if (now.tv_sec - monitor_started_at.tv_sec < 60) return;
 
-  LOGI("Boot completed, detaching from init to avoid ptrace exposure");
+    LOGW("Boot completion timeout reached, detaching from init to avoid ptrace exposure");
+  } else {
+    LOGI("Boot completed, detaching from init to avoid ptrace exposure");
+  }
 
   auto_stealth_stopped = true;
   stealth_detached = true;
   tracing_state = STOPPING;
-  monitor_stop_reason = "boot completed";
+  monitor_stop_reason = boot_done ? "boot completed" : "boot timeout";
 
   if (ptrace(PTRACE_INTERRUPT, 1, 0, 0) == -1) {
     PLOGE("failed to detach init after boot");
@@ -129,9 +167,9 @@ static void check_stealth_init_detach() {
 }
 
 void monitor_events_loop() {
-  struct epoll_event events[2];
+  struct epoll_event events[8];
   while (monitor_events_running) {
-    int nfds = epoll_wait(monitor_epoll_fd, events, 2, 500);
+    int nfds = epoll_wait(monitor_epoll_fd, events, 8, 500);
     if (nfds == -1 && errno != EINTR) {
       PLOGE("epoll_wait");
 
@@ -267,7 +305,9 @@ void rezygiskd_listener_callback() {
         } else if (tracing_state == STOPPED) {
           LOGI("Start tracing init");
 
-          ptrace(PTRACE_SEIZE, 1, 0, PTRACE_O_TRACEFORK);
+          if (!init_bridge_active) {
+            ptrace(PTRACE_SEIZE, 1, 0, PTRACE_O_TRACEFORK);
+          }
 
           stealth_detached = false;
           tracing_state = TRACING;
@@ -282,10 +322,7 @@ void rezygiskd_listener_callback() {
         if (tracing_state == TRACING) {
           LOGI("Stop tracing requested");
 
-          tracing_state = STOPPING;
-          monitor_stop_reason = "user requested";
-
-          ptrace(PTRACE_INTERRUPT, 1, 0, 0);
+          halt_tracing("user requested");
           update_status(NULL);
         }
 
@@ -540,9 +577,7 @@ static bool ensure_daemon_created(bool is_64bit) {
     if (should_stop_inject ## abi()) {                                \
       LOGW("Zygote" # abi " restart too much times, stop injecting"); \
                                                                       \
-      tracing_state = STOPPING;                                       \
-      monitor_stop_reason = "Zygote crashed";                         \
-      ptrace(PTRACE_INTERRUPT, 1, 0, 0);                              \
+      halt_tracing("Zygote crashed");                                 \
                                                                       \
       break;                                                          \
     }                                                                 \
@@ -550,9 +585,7 @@ static bool ensure_daemon_created(bool is_64bit) {
     if (!ensure_daemon_created(is_64)) {                              \
       LOGW("ReZygiskd " #abi "-bit not running, stop injecting");     \
                                                                       \
-      tracing_state = STOPPING;                                       \
-      monitor_stop_reason = "ReZygiskd not running";                  \
-      ptrace(PTRACE_INTERRUPT, 1, 0, 0);                              \
+      halt_tracing("ReZygiskd not running");                          \
                                                                       \
       break;                                                          \
     }                                                                 \
@@ -566,9 +599,7 @@ static bool ensure_daemon_created(bool is_64bit) {
     if (should_stop_inject32()) {                                  \
       LOGW("Tango restart too many times, stop injecting");        \
                                                                    \
-      tracing_state = STOPPING;                                    \
-      monitor_stop_reason = "Zygote crashed";                      \
-      ptrace(PTRACE_INTERRUPT, 1, 0, 0);                           \
+      halt_tracing("Zygote crashed");                              \
                                                                    \
       break;                                                       \
     }                                                              \
@@ -576,9 +607,7 @@ static bool ensure_daemon_created(bool is_64bit) {
     if (!ensure_daemon_created(false)) {                           \
       LOGW("ReZygiskd 32-bit not running, stop injecting");        \
                                                                    \
-      tracing_state = STOPPING;                                    \
-      monitor_stop_reason = "ReZygiskd not running";               \
-      ptrace(PTRACE_INTERRUPT, 1, 0, 0);                           \
+      halt_tracing("ReZygiskd not running");                       \
                                                                    \
       break;                                                       \
     }                                                              \
@@ -590,6 +619,217 @@ int sigchld_status;
 
 pid_t *sigchld_process;
 size_t sigchld_process_count = 0;
+
+static void fnv1a_socket_name(const char *workdir, char out[32]) {
+  uint64_t hash = 14695981039346656037ULL;
+  for (const unsigned char *p = (const unsigned char *)workdir; *p; p++) {
+    hash ^= *p;
+    hash *= 1099511628211ULL;
+  }
+
+  const char prefix[] = "sb_ev_";
+  const char hex[] = "0123456789abcdef";
+  memset(out, 0, 32);
+  out[0] = '\0';
+  for (size_t i = 0; i < 6; i++) out[1 + i] = prefix[i];
+  for (size_t i = 0; i < 16; i++) out[7 + i] = hex[(hash >> ((15 - i) * 4)) & 0xf];
+}
+
+static void write_sockcreate(const char *value, size_t len) {
+  int fd = open("/proc/thread-self/attr/sockcreate", O_WRONLY | O_CLOEXEC);
+  if (fd == -1) fd = open("/proc/self/attr/sockcreate", O_WRONLY | O_CLOEXEC);
+  if (fd == -1) return;
+
+  (void)write(fd, value, len);
+  close(fd);
+}
+
+static bool init_bridge_socket_init() {
+  char name[32];
+  fnv1a_socket_name(INIT_BRIDGE_WORKDIR, name);
+
+  struct sockaddr_un addr;
+  memset(&addr, 0, sizeof(addr));
+  addr.sun_family = AF_UNIX;
+  memcpy(addr.sun_path, name, INIT_ABSTRACT_NAME_LEN);
+  socklen_t addr_len = (socklen_t)(sizeof(sa_family_t) + INIT_ABSTRACT_NAME_LEN);
+
+  write_sockcreate("u:r:init:s0", strlen("u:r:init:s0"));
+  int fd = socket(AF_UNIX, SOCK_DGRAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
+  write_sockcreate("\n", 1);
+
+  if (fd == -1) {
+    PLOGE("create init bridge socket");
+    return false;
+  }
+
+  int passcred = 1;
+  if (setsockopt(fd, SOL_SOCKET, SO_PASSCRED, &passcred, sizeof(passcred)) == -1) {
+    PLOGE("setsockopt SO_PASSCRED");
+  }
+
+  if (bind(fd, (struct sockaddr *)&addr, addr_len) == -1) {
+    PLOGE("bind init bridge abstract socket");
+    close(fd);
+    return false;
+  }
+
+  init_bridge_fd = fd;
+  return true;
+}
+
+static pid_t get_ppid_of(pid_t pid) {
+  char path[64];
+  snprintf(path, sizeof(path), "/proc/%d/status", pid);
+
+  FILE *fp = fopen(path, "r");
+  if (fp == NULL) return -1;
+
+  pid_t ppid = -1;
+  char line[256];
+  while (fgets(line, sizeof(line), fp) != NULL) {
+    if (strncmp(line, "PPid:", 5) == 0) {
+      ppid = (pid_t)strtol(line + 5, NULL, 10);
+      break;
+    }
+  }
+
+  fclose(fp);
+  return ppid;
+}
+
+static void register_bridge_candidate(pid_t pid) {
+  if (pid <= 1) return;
+
+  for (size_t i = 0; i < sigchld_process_count; i++) {
+    if (sigchld_process[i] == pid) return;
+  }
+
+  for (size_t i = 0; i < sigchld_process_count; i++) {
+    if (sigchld_process[i] != 0) continue;
+
+    sigchld_process[i] = pid;
+    return;
+  }
+
+  pid_t *new_processes = (pid_t *)realloc(sigchld_process, sizeof(pid_t) * (sigchld_process_count + 1));
+  if (new_processes == NULL) {
+    PLOGE("realloc sigchld_process");
+    return;
+  }
+
+  sigchld_process = new_processes;
+  sigchld_process[sigchld_process_count] = pid;
+  sigchld_process_count++;
+}
+
+static void init_bridge_event_callback() {
+  while (1) {
+    struct init_bridge_event event;
+    struct sockaddr_un peer;
+    char control[CMSG_SPACE(sizeof(struct ucred))];
+
+    struct iovec iov = {
+      .iov_base = &event,
+      .iov_len = sizeof(event)
+    };
+    struct msghdr msg;
+    memset(&msg, 0, sizeof(msg));
+    msg.msg_name = &peer;
+    msg.msg_namelen = sizeof(peer);
+    msg.msg_iov = &iov;
+    msg.msg_iovlen = 1;
+    msg.msg_control = control;
+    msg.msg_controllen = sizeof(control);
+
+    ssize_t nread = recvmsg(init_bridge_fd, &msg, MSG_DONTWAIT | MSG_CMSG_CLOEXEC);
+    if (nread == -1) {
+      if (errno == EAGAIN || errno == EWOULDBLOCK) break;
+      if (errno == EINTR) continue;
+
+      PLOGE("recvmsg init bridge");
+      break;
+    }
+
+    if (nread != (ssize_t)sizeof(event)) continue;
+    if (event.magic != INIT_EVENT_MAGIC || event.version != INIT_EVENT_VERSION ||
+        event.kind != INIT_EVENT_BEFORE_EXEC) continue;
+
+    struct ucred cred = {
+      .pid = 0,
+      .uid = (uid_t)-1,
+      .gid = (gid_t)-1
+    };
+    for (struct cmsghdr *cmsg = CMSG_FIRSTHDR(&msg); cmsg != NULL; cmsg = CMSG_NXTHDR(&msg, cmsg)) {
+      if (cmsg->cmsg_level == SOL_SOCKET && cmsg->cmsg_type == SCM_CREDENTIALS &&
+          cmsg->cmsg_len >= CMSG_LEN(sizeof(struct ucred))) {
+        memcpy(&cred, CMSG_DATA(cmsg), sizeof(cred));
+        break;
+      }
+    }
+
+    pid_t child = cred.pid;
+    if (child > 1 && cred.uid == 0 && get_ppid_of(child) == 1) {
+      if (tracing_state == TRACING) {
+        if (ptrace(PTRACE_SEIZE, child, 0, PTRACE_O_TRACEEXEC) == -1) {
+          PLOGE("failed to seize pre-exec child %d", child);
+        } else {
+          register_bridge_candidate(child);
+          LOGD("Init bridge pre-exec child %d (%s)", child, event.path);
+        }
+      } else {
+        LOGD("Init bridge ignoring pre-exec child %d in state %d", child, tracing_state);
+      }
+    } else {
+      LOGW("Rejected init bridge event pid=%d uid=%u ppid=%d", child, (unsigned)cred.uid, get_ppid_of(child));
+    }
+
+    if (msg.msg_namelen > (socklen_t)sizeof(sa_family_t)) {
+      uint8_t proceed = 0;
+      (void)sendto(init_bridge_fd, &proceed, sizeof(proceed), MSG_DONTWAIT,
+                   (struct sockaddr *)&peer, msg.msg_namelen);
+    }
+  }
+}
+
+static int run_init_bridge_agent() {
+  char cwd[PATH_MAX];
+  if (getcwd(cwd, sizeof(cwd)) == NULL) {
+    PLOGE("getcwd");
+    return -1;
+  }
+
+  char agent_path[PATH_MAX];
+  snprintf(agent_path, sizeof(agent_path), "%s/bin/zygisk-ptrace" LP_SELECT("32", "64"), cwd);
+
+  char lib_path[PATH_MAX];
+  snprintf(lib_path, sizeof(lib_path), "%s/lib" LP_SELECT("", "64") "/libsys_bridge.so", cwd);
+
+  pid_t pid = fork();
+  if (pid == -1) {
+    PLOGE("fork init agent");
+    return -1;
+  }
+
+  if (pid == 0) {
+    execl(agent_path, agent_path, "init-agent", lib_path, INIT_BRIDGE_WORKDIR, NULL);
+    PLOGE("exec init agent");
+    _exit(1);
+  }
+
+  int status = 0;
+  while (waitpid(pid, &status, 0) == -1) {
+    if (errno == EINTR) continue;
+
+    PLOGE("waitpid init agent");
+    return -1;
+  }
+
+  if (WIFEXITED(status) && WEXITSTATUS(status) == 0) return 0;
+
+  LOGW("init bridge agent failed (status 0x%x)", status);
+  return -1;
+}
 
 static bool claim_init_tracer() {
   if (ptrace(PTRACE_SEIZE, 1, 0, PTRACE_O_TRACEFORK) == -1) {
@@ -660,8 +900,10 @@ void sigchld_listener_callback() {
     int pid;
     while ((pid = waitpid(-1, &sigchld_status, __WALL | WNOHANG)) != 0) {
       if (pid == -1) {
-        if (tracing_state == STOPPED && errno == ECHILD) break;
+        if (errno == EINTR) continue;
+        if (errno == ECHILD) break;
         PLOGE("waitpid");
+        break;
       }
 
       if (pid == 1) {
@@ -1034,9 +1276,9 @@ static bool prepare_environment() {
 void init_monitor() {
   LOGI("ReZygisk %s", ZKSU_VERSION);
 
-  if (!prepare_environment()) exit(1);
+  clock_gettime(CLOCK_MONOTONIC, &monitor_started_at);
 
-  if (!claim_init_tracer()) exit(1);
+  if (!prepare_environment()) exit(1);
 
   monitor_events_init();
 
@@ -1049,6 +1291,28 @@ void init_monitor() {
   }
 
   monitor_events_register_event(rezygiskd_listener_callback, monitor_sock_fd, EPOLLIN | EPOLLET);
+
+  if (init_bridge_socket_init()) {
+    monitor_events_register_event(init_bridge_event_callback, init_bridge_fd, EPOLLIN | EPOLLET);
+
+    if (run_init_bridge_agent() == 0) {
+      init_bridge_active = true;
+      LOGI("Init lifecycle bridge active, init remains untraced");
+    } else {
+      LOGW("Init lifecycle bridge unavailable, falling back to ptrace init tracking");
+
+      epoll_ctl(monitor_epoll_fd, EPOLL_CTL_DEL, init_bridge_fd, NULL);
+      close(init_bridge_fd);
+      init_bridge_fd = -1;
+    }
+  } else {
+    LOGW("Init lifecycle bridge socket unavailable, falling back to ptrace init tracking");
+  }
+
+  if (!init_bridge_active) {
+    if (!claim_init_tracer()) exit(1);
+    init_traced = true;
+  }
 
   if (sigchld_listener_init() == false) {
     LOGE("failed to create signalfd");
@@ -1067,6 +1331,8 @@ void init_monitor() {
              either manually call the stops or save to a structure. */
   rezygiskd_listener_stop();
   sigchld_listener_stop();
+  if (init_bridge_fd >= 0) close(init_bridge_fd);
+  init_bridge_fd = -1;
 
   if (status64.daemon_info) free(status64.daemon_info);
   if (status64.daemon_error_info) free(status64.daemon_error_info);

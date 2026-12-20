@@ -155,6 +155,7 @@ struct rezygisk_module {
   struct rezygisk_api api;
 
   struct csoloader lib;
+  void *custom_handle;
 
   dev_t dev;
   ino_t ino;

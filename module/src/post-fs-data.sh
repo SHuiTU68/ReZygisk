@@ -46,6 +46,17 @@ rm -rf "$TMP_PATH"
 
 mkdir -p "$TMP_PATH/treat_wheel"
 chcon u:object_r:system_file:s0 "$TMP_PATH/treat_wheel"
+
+# INFO: Exec targets that the resident init lifecycle bridge should report to the monitor
+cat > "$TMP_PATH/init_targets" <<'EOF'
+name=app_process
+name=app_process32
+name=app_process64
+path=/system_ext/bin/tango_translator
+EOF
+chmod 644 "$TMP_PATH/init_targets"
+chcon u:object_r:system_file:s0 "$TMP_PATH/init_targets"
+
 create_sys_perm $TMP_PATH
 
 if [ -f "$TW_STATE_BACKUP" ]; then

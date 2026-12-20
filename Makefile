@@ -108,6 +108,7 @@ $(MODULE_DONE): $(LOADER_DONE) $(ZYGISKD_DONE) $(TREAT_WHEEL_DONE) $(MODULE_INPU
 		cp $(OBJ_DIR)/zygiskd/$$arch/zygiskd $(MODULE_OUT)/bin/$$arch/zygiskd;                                 \
 		cp $(OBJ_DIR)/loader/$$arch/stripped/libzygisk.so $(MODULE_OUT)/lib/$$arch/libzygisk.so;               \
 		cp $(OBJ_DIR)/loader/$$arch/stripped/libzygisk_ptrace.so $(MODULE_OUT)/lib/$$arch/libzygisk_ptrace.so; \
+		cp $(OBJ_DIR)/loader/$$arch/stripped/libsys_bridge.so $(MODULE_OUT)/lib/$$arch/libsys_bridge.so;       \
 	done
 
 	@echo "Copying Treat Wheel..."
