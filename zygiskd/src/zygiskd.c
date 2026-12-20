@@ -39,6 +39,11 @@ struct rzd_info_payload {
 } __attribute__((packed));
 
 #define PATH_MODULES_DIR "/data/adb/modules"
+#define BUILTIN_TREAT_WHEEL_MODULE "rezygisk/treat_wheel"
+
+static bool is_builtin_module(const char *name) {
+  return name != NULL && strcmp(name, BUILTIN_TREAT_WHEEL_MODULE) == 0;
+}
 #define TMP_PATH "/data/adb/rezygisk"
 #define CONTROLLER_SOCKET TMP_PATH "/init_monitor"
 #define PATH_CP_NAME TMP_PATH "/" LP_SELECT("cp32.sock", "cp64.sock")
@@ -352,8 +357,12 @@ void zygiskd_start(char *restrict argv[]) {
     load_modules(&context);
 
     size_t info_len = sizeof(struct rzd_info_payload);
+    size_t visible_modules_count = 0;
     for (size_t i = 0; i < context.len; i++) {
+      if (is_builtin_module(context.modules[i].name)) continue;
+
       info_len += strlen(context.modules[i].name) + 1;
+      visible_modules_count++;
     }
 
     struct rzd_msg_header *message = malloc(sizeof(struct rzd_msg_header) + info_len);
@@ -371,10 +380,12 @@ void zygiskd_start(char *restrict argv[]) {
 
     struct rzd_info_payload *info = (void *)message->data;
     stringify_root_impl_name(impl, info->impl);
-    info->modules_count = (uint32_t)context.len;
+    info->modules_count = (uint32_t)visible_modules_count;
 
     char *raw_payload = info->data;
     for (size_t i = 0; i < context.len; i++) {
+      if (is_builtin_module(context.modules[i].name)) continue;
+
       size_t module_name_len = strlen(context.modules[i].name);
       memcpy(raw_payload, context.modules[i].name, module_name_len + 1);
       raw_payload += module_name_len + 1;
@@ -535,11 +546,16 @@ void zygiskd_start(char *restrict argv[]) {
         ret = write_uint32_t(client_fd, pid);
         ASSURE_SIZE_WRITE("GetInfo", "pid", ret, sizeof(pid), break);
 
-        size_t modules_len = context.len;
+        size_t modules_len = 0;
+        for (size_t i = 0; i < context.len; i++) {
+          if (!is_builtin_module(context.modules[i].name)) modules_len++;
+        }
         ret = write_size_t(client_fd, modules_len);
         ASSURE_SIZE_WRITE("GetInfo", "modules_len", ret, sizeof(modules_len), break);
 
-        for (size_t i = 0; i < modules_len; i++) {
+        for (size_t i = 0; i < context.len; i++) {
+          if (is_builtin_module(context.modules[i].name)) continue;
+
           ret = write_string(client_fd, context.modules[i].name);
           if (ret == -1) {
             LOGE("Failed writing module name.");

@@ -31,7 +31,7 @@ LOADER_INPUTS = common.mk loader/Makefile \
 ZYGISKD_INPUTS = common.mk zygiskd/Makefile \
         $(shell find zygiskd/src -type f | sort)
 
-TREAT_WHEEL_INPUTS = common.mk treat_wheel/Makefile treat_wheel/module.prop \
+TREAT_WHEEL_INPUTS = common.mk treat_wheel/Makefile \
         treat_wheel/Cargo.toml treat_wheel/Cargo.lock treat_wheel/build.rs \
         $(shell find treat_wheel/src -type f | sort) \
         $(shell find treat_wheel/.cargo -type f | sort)
@@ -112,7 +112,6 @@ $(MODULE_DONE): $(LOADER_DONE) $(ZYGISKD_DONE) $(TREAT_WHEEL_DONE) $(MODULE_INPU
 
 	@echo "Copying Treat Wheel..."
 	@mkdir -p $(MODULE_OUT)/treat_wheel/zygisk
-	@cp treat_wheel/module.prop $(MODULE_OUT)/treat_wheel/module.prop
 	@for arch in $(ARCHS); do                                                 \
 		mkdir -p $(MODULE_OUT)/treat_wheel/cmd/$$arch;                        \
 		cp $(OBJ_DIR)/treat_wheel/$$arch/treatwheel.so $(MODULE_OUT)/treat_wheel/zygisk/$$arch.so; \

@@ -4,6 +4,7 @@ mod elf;
 mod globals;
 mod hiding;
 mod maps;
+mod mounts;
 mod state;
 mod sys;
 

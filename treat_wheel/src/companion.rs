@@ -80,6 +80,9 @@ pub fn zygisk_companion_entry(module_fd: c_int) {
                     "Found ignoring state: {}",
                     loaded.is_ignoring as u8
                 ));
+                if !loaded.is_ignoring {
+                    crate::mounts::sanitize_root_mounts();
+                }
                 let bytes = loaded.to_bytes();
                 if sys::write_loop(module_fd, &bytes) != bytes.len() as isize {
                     break;

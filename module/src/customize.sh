@@ -152,7 +152,6 @@ if [ "$SUPPORTS_64BIT" = true ]; then
 fi
 
 mkdir -p "$MODPATH/treat_wheel/zygisk" "$MODPATH/treat_wheel/cmd"
-extract "$ZIPFILE" 'treat_wheel/module.prop' "$MODPATH/treat_wheel" true
 
 if [ "$ARCH" = "x86" ] || [ "$ARCH" = "x64" ]; then
   if [ "$SUPPORTS_32BIT" = true ]; then
