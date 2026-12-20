@@ -61,6 +61,11 @@
   opacity: 1;
 }
 
+#nav_treat_wheel_title {
+  white-space: nowrap;
+  font-size: 10px;
+}
+
 .navicon {
   background: var(--small-card);
   display: flex;

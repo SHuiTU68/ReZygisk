@@ -725,38 +725,58 @@ pub struct TwMemInfo {
     pub size: usize,
 }
 
-pub fn tw_get_mem_info() -> TwMemInfo {
-    struct Search {
-        marker: usize,
-        found: bool,
-        lo: usize,
-        hi: usize,
-    }
+extern "C" {
+    static __ehdr_start: u8;
+}
 
-    unsafe extern "C" fn cb(
-        info: *mut libc::dl_phdr_info,
-        _size: usize,
-        data: *mut c_void,
-    ) -> c_int {
-        let search = &mut *(data as *mut Search);
-        let info = &*info;
-        if info.dlpi_phdr.is_null() || info.dlpi_phnum == 0 {
-            return 0;
+pub fn tw_get_mem_info() -> TwMemInfo {
+    unsafe {
+        let base = &__ehdr_start as *const u8 as usize;
+        if base == 0 {
+            sys::loge("Invalid in-memory ELF header");
+            return TwMemInfo::default();
         }
 
-        let base = info.dlpi_addr as usize;
-        let phnum = info.dlpi_phnum as usize;
-        let phdr = info.dlpi_phdr;
+        let ident = std::slice::from_raw_parts(base as *const u8, 4);
+        if ident != b"\x7fELF" {
+            sys::loge("Invalid in-memory ELF header");
+            return TwMemInfo::default();
+        }
 
-        let mut found_here = false;
+        #[cfg(target_pointer_width = "64")]
+        let (e_phoff, e_phentsize, e_phnum, ehdr_size) = {
+            let e_phoff = (base as *const u64).read_unaligned();
+            let e_phentsize = ((base + 54) as *const u16).read_unaligned();
+            let e_phnum = ((base + 56) as *const u16).read_unaligned();
+            (e_phoff as usize, e_phentsize as usize, e_phnum as usize, 64usize)
+        };
+        #[cfg(target_pointer_width = "32")]
+        let (e_phoff, e_phentsize, e_phnum, ehdr_size) = {
+            let e_phoff = ((base + 28) as *const u32).read_unaligned();
+            let e_phentsize = ((base + 42) as *const u16).read_unaligned();
+            let e_phnum = ((base + 44) as *const u16).read_unaligned();
+            (e_phoff as usize, e_phentsize as usize, e_phnum as usize, 52usize)
+        };
+
+        #[cfg(target_pointer_width = "64")]
+        let phdr_size = std::mem::size_of::<libc::Elf64_Phdr>();
+        #[cfg(target_pointer_width = "32")]
+        let phdr_size = std::mem::size_of::<libc::Elf32_Phdr>();
+
+        if e_phentsize != phdr_size || e_phnum == 0 || e_phoff < ehdr_size {
+            sys::loge("Invalid in-memory ELF header");
+            return TwMemInfo::default();
+        }
+
+        let phdrs = base.wrapping_add(e_phoff);
         let mut lo = usize::MAX;
         let mut hi = 0usize;
 
-        for i in 0..phnum {
+        for i in 0..e_phnum {
             #[cfg(target_pointer_width = "64")]
-            let p = unsafe { *phdr.add(i) as libc::Elf64_Phdr };
+            let p = &*((phdrs + i * e_phentsize) as *const libc::Elf64_Phdr);
             #[cfg(target_pointer_width = "32")]
-            let p = unsafe { *phdr.add(i) as Elf32_Phdr };
+            let p = &*((phdrs + i * e_phentsize) as *const libc::Elf32_Phdr);
 
             if p.p_type != PT_LOAD {
                 continue;
@@ -764,43 +784,22 @@ pub fn tw_get_mem_info() -> TwMemInfo {
 
             let start = base.wrapping_add(p.p_vaddr as usize);
             let end = start.wrapping_add(p.p_memsz as usize);
-            if search.marker >= start && search.marker < end {
-                found_here = true;
-            }
             lo = lo.min(start);
             hi = hi.max(end);
         }
 
-        if !found_here || lo == usize::MAX || hi <= lo {
-            return 0;
+        if lo == usize::MAX || hi <= lo {
+            sys::loge("Failed to find a loaded segment in the in-memory ELF header");
+            return TwMemInfo::default();
         }
 
         let page = sys::page_size();
-        search.found = true;
-        search.lo = lo & !(page - 1);
-        search.hi = sys::align_up(hi, page);
-        1
-    }
+        let start = lo & !(page - 1);
+        let end = sys::align_up(hi, page);
 
-    let marker = tw_get_mem_info as usize;
-    let mut search = Search {
-        marker,
-        found: false,
-        lo: 0,
-        hi: 0,
-    };
-
-    unsafe {
-        libc::dl_iterate_phdr(Some(cb), &mut search as *mut Search as *mut c_void);
-    }
-
-    if !search.found {
-        sys::loge("Failed to get Treat Wheel's memory region");
-        return TwMemInfo::default();
-    }
-
-    TwMemInfo {
-        start: search.lo,
-        size: search.hi - search.lo,
+        TwMemInfo {
+            start,
+            size: end - start,
+        }
     }
 }

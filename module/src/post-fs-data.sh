@@ -44,9 +44,10 @@ fi
 
 rm -rf "$TMP_PATH"
 
+mkdir -p "$TMP_PATH/treat_wheel"
+chcon u:object_r:system_file:s0 "$TMP_PATH/treat_wheel"
 create_sys_perm $TMP_PATH
 
-mkdir -p "$TMP_PATH/treat_wheel"
 if [ -f "$TW_STATE_BACKUP" ]; then
   mv -f "$TW_STATE_BACKUP" "$TMP_PATH/treat_wheel/state"
 else
