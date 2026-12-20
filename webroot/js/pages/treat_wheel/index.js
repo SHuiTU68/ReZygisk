@@ -38,7 +38,7 @@ let lastRootImpl = null
 async function _loadState() {
   const result = await exec(`cat ${STATE_PATH}`)
   if (result.errno !== 0) {
-    toast('Error getting state of Treat Wheel!')
+    toast('Error getting state of TW!')
 
     return false
   }
@@ -78,7 +78,7 @@ function _serializeState() {
 
 async function _writeState() {
   const result = await exec(`mkdir -p /data/adb/rezygisk/treat_wheel && echo "${_serializeState()}" > ${STATE_PATH}`)
-  if (result.errno !== 0) toast('Error saving Treat Wheel state!')
+  if (result.errno !== 0) toast('Error saving TW state!')
 }
 
 async function _resetStatus() {

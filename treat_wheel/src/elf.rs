@@ -745,7 +745,7 @@ pub fn tw_get_mem_info() -> TwMemInfo {
 
         #[cfg(target_pointer_width = "64")]
         let (e_phoff, e_phentsize, e_phnum, ehdr_size) = {
-            let e_phoff = (base as *const u64).read_unaligned();
+            let e_phoff = ((base + 32) as *const u64).read_unaligned();
             let e_phentsize = ((base + 54) as *const u16).read_unaligned();
             let e_phnum = ((base + 56) as *const u16).read_unaligned();
             (e_phoff as usize, e_phentsize as usize, e_phnum as usize, 64usize)
