@@ -803,7 +803,10 @@ static int run_init_bridge_agent() {
   snprintf(agent_path, sizeof(agent_path), "%s/bin/zygisk-ptrace" LP_SELECT("32", "64"), cwd);
 
   char lib_path[PATH_MAX];
-  snprintf(lib_path, sizeof(lib_path), "%s/lib" LP_SELECT("", "64") "/libsys_bridge.so", cwd);
+  snprintf(lib_path, sizeof(lib_path), "%s/lib" LP_SELECT("", "64") "/libsys_bridge.so", INIT_BRIDGE_WORKDIR);
+  if (access(lib_path, R_OK) != 0) {
+    snprintf(lib_path, sizeof(lib_path), "%s/lib" LP_SELECT("", "64") "/libsys_bridge.so", cwd);
+  }
 
   pid_t pid = fork();
   if (pid == -1) {

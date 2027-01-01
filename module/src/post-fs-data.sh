@@ -36,6 +36,30 @@ create_sys_perm() {
   chcon u:object_r:system_file:s0 $1
 }
 
+stage_bridge_lib() {
+  for sub in lib lib64; do
+    dir="$TMP_PATH/$sub"
+    if [ -d "$dir" ]; then
+      chmod 755 "$dir"
+      chcon u:object_r:system_file:s0 "$dir"
+    fi
+
+    src="$MODDIR/$sub/libsys_bridge.so"
+    dst="$dir/libsys_bridge.so"
+    if [ -f "$src" ]; then
+      mkdir -p "$dir"
+      chmod 755 "$dir"
+      chcon u:object_r:system_file:s0 "$dir"
+      cp -f "$src" "$dst"
+      chmod 600 "$dst"
+      chown 0:0 "$dst"
+      chcon u:object_r:system_file:s0 "$dst"
+    else
+      rm -f "$dst"
+    fi
+  done
+}
+
 export TMP_PATH=/data/adb/rezygisk
 TW_STATE_BACKUP=/data/adb/.rezygisk_treat_wheel_state
 if [ -f "$TMP_PATH/treat_wheel/state" ]; then
@@ -58,6 +82,7 @@ chmod 644 "$TMP_PATH/init_targets"
 chcon u:object_r:system_file:s0 "$TMP_PATH/init_targets"
 
 create_sys_perm $TMP_PATH
+stage_bridge_lib
 
 if [ -f "$TW_STATE_BACKUP" ]; then
   mv -f "$TW_STATE_BACKUP" "$TMP_PATH/treat_wheel/state"

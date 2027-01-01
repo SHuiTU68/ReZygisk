@@ -14,6 +14,7 @@
 #include <sys/mman.h>
 #include <sys/ptrace.h>
 #include <sys/stat.h>
+#include <sys/uio.h>
 #include <sys/wait.h>
 
 #include <dlfcn.h>
@@ -34,6 +35,22 @@
 
 #ifndef RTLD_NOW
   #define RTLD_NOW 2
+#endif
+
+#ifndef NT_PRFPREG
+  #define NT_PRFPREG 2
+#endif
+
+#ifndef NT_ARM_SYSTEM_CALL
+  #define NT_ARM_SYSTEM_CALL 0x404
+#endif
+
+#ifndef NT_ARM_VFP
+  #define NT_ARM_VFP 0x400
+#endif
+
+#ifndef PTRACE_SET_SYSCALL
+  #define PTRACE_SET_SYSCALL 23
 #endif
 
 /* INFO: Ported from NyaZygisk's init lifecycle bridge bootstrap. */
@@ -76,13 +93,77 @@ static bool wait_for_init_stop(int *status) {
   #define ELF_ST_TYPE_OF(sym) ELF32_ST_TYPE((sym).st_info)
 #endif
 
+struct fp_regs_backup {
+  int pid;
+  unsigned long regset;
+  uint8_t buf[1024] __attribute__((aligned(16)));
+  size_t len;
+  bool active;
+};
+
+static void save_fp_regs(struct fp_regs_backup *backup, int pid) {
+  memset(backup, 0, sizeof(*backup));
+  backup->pid = pid;
+
+  const unsigned long candidates[] = {
+    #if defined(__arm__)
+      NT_ARM_VFP,
+    #endif
+    NT_PRFPREG
+  };
+  for (size_t i = 0; i < sizeof(candidates) / sizeof(candidates[0]); i++) {
+    struct iovec iov = { .iov_base = backup->buf, .iov_len = sizeof(backup->buf) };
+    if (ptrace(PTRACE_GETREGSET, pid, (void *)candidates[i], &iov) == 0 &&
+        iov.iov_len > 0 && iov.iov_len <= sizeof(backup->buf)) {
+      backup->regset = candidates[i];
+      backup->len = iov.iov_len;
+      backup->active = true;
+      return;
+    }
+  }
+
+  LOGW("FP/SIMD state unavailable for pid %d, continuing best-effort", pid);
+}
+
+static void restore_fp_regs(struct fp_regs_backup *backup) {
+  if (!backup->active) return;
+
+  struct iovec iov = { .iov_base = backup->buf, .iov_len = backup->len };
+  if (ptrace(PTRACE_SETREGSET, backup->pid, (void *)backup->regset, &iov) == -1) {
+    LOGW("FP/SIMD restore failed for pid %d: %s", backup->pid, strerror(errno));
+  }
+}
+
+static void cancel_syscall_restart(int pid) {
+  #if defined(__arm__)
+    if (ptrace(PTRACE_SET_SYSCALL, pid, 0, (void *)(intptr_t)-1) != 0) {
+      LOGW("PTRACE_SET_SYSCALL(-1) failed for pid %d: %s", pid, strerror(errno));
+    }
+  #elif defined(__aarch64__)
+    int sysno = -1;
+    struct iovec iov = { .iov_base = &sysno, .iov_len = sizeof(sysno) };
+    if (ptrace(PTRACE_SETREGSET, pid, (void *)NT_ARM_SYSTEM_CALL, &iov) != 0) {
+      LOGW("PTRACE_SETREGSET(NT_ARM_SYSTEM_CALL, -1) failed for pid %d: %s", pid, strerror(errno));
+    }
+  #else
+    (void)pid;
+  #endif
+}
+
 static const struct map_entry *find_module_map_by_basename(const struct maps_info *map, const char *basename) {
   for (size_t i = 0; i < map->length; i++) {
     const struct map_entry *m = &map->maps[i];
     if (!m->path || m->offset != 0) continue;
 
     const char *base = position_after(m->path, '/');
-    if (strcmp(base, basename) == 0) return m;
+    size_t base_len = strlen(base);
+    const char deleted_suffix[] = " (deleted)";
+    if (base_len > sizeof(deleted_suffix) - 1 &&
+        strcmp(base + base_len - (sizeof(deleted_suffix) - 1), deleted_suffix) == 0) {
+      base_len -= sizeof(deleted_suffix) - 1;
+    }
+
+    if (strlen(basename) == base_len && strncmp(base, basename, base_len) == 0) return m;
   }
 
   return NULL;
@@ -306,22 +387,174 @@ static bool resolve_symbol_in_elf_bytes(const uint8_t *base, size_t size, const 
   return false;
 }
 
+static bool resolve_symbol_in_remote_memory(int pid, const struct map_entry *map,
+                                             const char *func, uintptr_t *out_offset) {
+  if (!map || map->start == 0) return false;
+
+  ElfW(Ehdr) ehdr;
+  if (read_proc(pid, map->start, &ehdr, sizeof(ehdr)) != (ssize_t)sizeof(ehdr)) return false;
+
+  const unsigned char expected_class = (sizeof(void *) == 8) ? ELFCLASS64 : ELFCLASS32;
+  if (memcmp(ehdr.e_ident, ELFMAG, SELFMAG) != 0 ||
+      ehdr.e_ident[EI_CLASS] != expected_class ||
+      ehdr.e_ident[EI_DATA] != ELFDATA2LSB ||
+      ehdr.e_phentsize != sizeof(ElfW(Phdr)) || ehdr.e_phnum == 0 || ehdr.e_phnum > 64) {
+    return false;
+  }
+
+  ElfW(Phdr) *phdrs = malloc((size_t)ehdr.e_phnum * sizeof(ElfW(Phdr)));
+  if (!phdrs) return false;
+  if (read_proc(pid, map->start + ehdr.e_phoff, phdrs,
+                (size_t)ehdr.e_phnum * sizeof(ElfW(Phdr))) !=
+      (ssize_t)((size_t)ehdr.e_phnum * sizeof(ElfW(Phdr)))) {
+    free(phdrs);
+    return false;
+  }
+
+  bool found_load = false;
+  uintptr_t map0_vaddr = 0;
+  const ElfW(Phdr) *dyn_ph = NULL;
+  for (ElfW(Half) i = 0; i < ehdr.e_phnum; i++) {
+    if (phdrs[i].p_type == PT_LOAD) {
+      if (phdrs[i].p_offset == 0) {
+        map0_vaddr = (uintptr_t)phdrs[i].p_vaddr;
+        found_load = true;
+      } else if (!found_load) {
+        map0_vaddr = (uintptr_t)(phdrs[i].p_vaddr - phdrs[i].p_offset);
+        found_load = true;
+      }
+    } else if (phdrs[i].p_type == PT_DYNAMIC && phdrs[i].p_memsz >= sizeof(ElfW(Dyn)) &&
+               phdrs[i].p_memsz <= 65536) {
+      dyn_ph = &phdrs[i];
+    }
+  }
+  if (!found_load || !dyn_ph) {
+    free(phdrs);
+    return false;
+  }
+
+  const uintptr_t runtime_bias = map->start - map0_vaddr;
+  size_t dyn_count = (size_t)dyn_ph->p_memsz / sizeof(ElfW(Dyn));
+  ElfW(Dyn) *dyns = malloc(dyn_count * sizeof(ElfW(Dyn)));
+  if (!dyns) {
+    free(phdrs);
+    return false;
+  }
+  if (read_proc(pid, runtime_bias + dyn_ph->p_vaddr, dyns, dyn_count * sizeof(ElfW(Dyn))) !=
+      (ssize_t)(dyn_count * sizeof(ElfW(Dyn)))) {
+    free(dyns);
+    free(phdrs);
+    return false;
+  }
+
+  uintptr_t symtab_vaddr = 0;
+  uintptr_t strtab_vaddr = 0;
+  uintptr_t hash_vaddr = 0;
+  uintptr_t gnu_hash_vaddr = 0;
+  size_t strsz = 0;
+  size_t syment = sizeof(ElfW(Sym));
+  for (size_t i = 0; i < dyn_count; i++) {
+    if (dyns[i].d_tag == DT_NULL) break;
+    switch (dyns[i].d_tag) {
+      case DT_SYMTAB: symtab_vaddr = (uintptr_t)dyns[i].d_un.d_ptr; break;
+      case DT_STRTAB: strtab_vaddr = (uintptr_t)dyns[i].d_un.d_ptr; break;
+      case DT_STRSZ: strsz = (size_t)dyns[i].d_un.d_val; break;
+      case DT_SYMENT: syment = (size_t)dyns[i].d_un.d_val; break;
+      case DT_HASH: hash_vaddr = (uintptr_t)dyns[i].d_un.d_ptr; break;
+      case DT_GNU_HASH: gnu_hash_vaddr = (uintptr_t)dyns[i].d_un.d_ptr; break;
+      default: break;
+    }
+  }
+  free(dyns);
+
+  if (!symtab_vaddr || !strtab_vaddr || !strsz || strsz > (4U << 20) ||
+      syment != sizeof(ElfW(Sym))) {
+    free(phdrs);
+    return false;
+  }
+
+  /* INFO: Dynamic pointers in a PIE/DSO are virtual addresses. Translate them to
+           runtime addresses inside the target mapping. */
+  #define TO_RT(ptr) (runtime_bias + (uintptr_t)(ptr))
+  const uintptr_t symtab_rt = TO_RT(symtab_vaddr);
+  const uintptr_t strtab_rt = TO_RT(strtab_vaddr);
+  const uintptr_t hash_rt = hash_vaddr ? TO_RT(hash_vaddr) : 0;
+  const uintptr_t gnu_hash_rt = gnu_hash_vaddr ? TO_RT(gnu_hash_vaddr) : 0;
+
+  size_t sym_count = 0;
+  if (hash_rt) {
+    uint32_t hdr[2] = { 0 };
+    if (read_proc(pid, hash_rt, hdr, sizeof(hdr)) == (ssize_t)sizeof(hdr)) sym_count = hdr[1];
+  }
+  if (!sym_count && gnu_hash_rt) {
+    for (ElfW(Half) i = 0; i < ehdr.e_phnum; i++) {
+      if (phdrs[i].p_type != PT_LOAD) continue;
+      uintptr_t seg_start = runtime_bias + (uintptr_t)phdrs[i].p_vaddr;
+      uintptr_t seg_end = seg_start + (uintptr_t)phdrs[i].p_filesz;
+      if (gnu_hash_rt < seg_start || gnu_hash_rt >= seg_end) continue;
+      size_t gh_len = (size_t)(seg_end - gnu_hash_rt);
+      if (gh_len > (256U << 10)) gh_len = 256U << 10;
+      uint8_t *gh_buf = malloc(gh_len);
+      if (gh_buf) {
+        if (read_proc(pid, gnu_hash_rt, gh_buf, gh_len) == (ssize_t)gh_len) {
+          sym_count = compute_gnu_hash_sym_count((const uint32_t *)gh_buf, gh_len);
+        }
+        free(gh_buf);
+      }
+      break;
+    }
+  }
+  free(phdrs);
+  if (!sym_count || sym_count > 131072) return false;
+
+  char *strtab = malloc(strsz);
+  ElfW(Sym) *syms = malloc(sym_count * sizeof(ElfW(Sym)));
+  if (!strtab || !syms) {
+    free(strtab);
+    free(syms);
+    return false;
+  }
+
+  bool ok = false;
+  if (read_proc(pid, strtab_rt, strtab, strsz) == (ssize_t)strsz &&
+      read_proc(pid, symtab_rt, syms, sym_count * sizeof(ElfW(Sym))) ==
+        (ssize_t)(sym_count * sizeof(ElfW(Sym)))) {
+    for (size_t j = 1; j < sym_count; j++) {
+      if (match_elf_symbol(&syms[j], strtab, strsz, func, map0_vaddr, out_offset)) {
+        ok = true;
+        break;
+      }
+    }
+  }
+
+  free(strtab);
+  free(syms);
+  #undef TO_RT
+  return ok;
+}
+
 static void *resolve_remote_module_symbol(int pid, struct maps_info *remote_map, const char *basename, const char *func) {
   const struct map_entry *map = find_module_map_by_basename(remote_map, basename);
   if (!map) return NULL;
 
+  uintptr_t offset = 0;
+  bool ok = false;
+
   size_t size = 0;
   uint8_t *data = load_remote_module_elf(pid, map, &size);
-  if (!data) {
-    LOGW("failed to read ELF %s from pid %d", basename, pid);
-    return NULL;
+  if (data) {
+    ok = resolve_symbol_in_elf_bytes(data, size, func, &offset);
+    munmap(data, size);
+    if (!ok) LOGW("failed to resolve %s!%s from ELF file, trying process memory", basename, func);
+  } else {
+    LOGW("failed to read ELF %s from pid %d, trying process memory", basename, pid);
   }
 
-  uintptr_t offset = 0;
-  bool ok = resolve_symbol_in_elf_bytes(data, size, func, &offset);
-  munmap(data, size);
   if (!ok) {
-    LOGW("failed to resolve %s!%s from ELF", basename, func);
+    ok = resolve_symbol_in_remote_memory(pid, map, func, &offset);
+  }
+  if (!ok) {
+    LOGW("failed to resolve %s!%s from process memory", basename, func);
     return NULL;
   }
 
@@ -567,6 +800,12 @@ bool inject_init_bridge(const char *lib_path, const char *workdir) {
     return false;
   }
 
+  struct fp_regs_backup fp_backup;
+  save_fp_regs(&fp_backup, 1);
+
+  /* INFO: Cancel any in-progress syscall restart state before executing remote calls. */
+  cancel_syscall_restart(1);
+
   struct user_regs_struct regs = backup;
   /* INFO: Reserve scratch slack below the interrupted frame before pushing arguments. */
   regs.REG_SP = (regs.REG_SP - 256) & ~(uintptr_t)0xf;
@@ -577,8 +816,8 @@ bool inject_init_bridge(const char *lib_path, const char *workdir) {
   regs.orig_eax = -1;
   regs.eax = 0;
 #elif defined(__arm__)
-  regs.uregs[17] = -1;
   regs.uregs[0] = 0;
+  regs.uregs[16] &= ~0x0600fc00lu;
 #elif defined(__aarch64__)
   regs.regs[0] = 0;
   regs.pstate &= ~(3ULL << 10);
@@ -744,8 +983,8 @@ cleanup:
     backup.orig_rax = -1;
 #elif defined(__i386__)
     backup.orig_eax = -1;
-#elif defined(__arm__)
-    backup.uregs[17] = -1;
+#elif defined(__arm__) || defined(__aarch64__)
+    cancel_syscall_restart(1);
 #endif
   }
 
@@ -756,6 +995,7 @@ cleanup:
     write_proc(1, stack_start, stack_backup, stack_size);
   }
   if (stack_backup) free(stack_backup);
+  restore_fp_regs(&fp_backup);
 
   if (!set_regs(1, &backup)) {
     LOGE("failed to restore init registers");

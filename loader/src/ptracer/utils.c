@@ -3,6 +3,7 @@
 #include <stddef.h>
 #include <string.h>
 #include <errno.h>
+#include <stdint.h>
 
 #include <inttypes.h>
 #include <linux/limits.h>
@@ -21,40 +22,170 @@
 
 #include "utils.h"
 
+static ssize_t write_proc_mem(int pid, uintptr_t remote_addr, const void *buf, size_t len) {
+  if (len == 0) return 0;
+
+  char path[64];
+  snprintf(path, sizeof(path), "/proc/%d/mem", pid);
+  int fd = open(path, O_RDWR | O_CLOEXEC);
+  if (fd < 0) return -1;
+
+  const uint8_t *in = buf;
+  size_t total = 0;
+  int saved_errno = 0;
+  while (total < len) {
+    ssize_t n = pwrite64(fd, in + total, len - total, (off64_t)(remote_addr + total));
+    if (n < 0) {
+      if (errno == EINTR) continue;
+      saved_errno = errno;
+      break;
+    }
+    if (n == 0) {
+      saved_errno = EIO;
+      break;
+    }
+    total += (size_t)n;
+  }
+
+  close(fd);
+  if (total > 0) return (ssize_t)total;
+  errno = saved_errno ? saved_errno : EIO;
+  return -1;
+}
+
+static ssize_t read_proc_mem(int pid, uintptr_t remote_addr, void *buf, size_t len) {
+  if (len == 0) return 0;
+
+  char path[64];
+  snprintf(path, sizeof(path), "/proc/%d/mem", pid);
+  int fd = open(path, O_RDONLY | O_CLOEXEC);
+  if (fd < 0) return -1;
+
+  uint8_t *out = buf;
+  size_t total = 0;
+  int saved_errno = 0;
+  while (total < len) {
+    ssize_t n = pread64(fd, out + total, len - total, (off64_t)(remote_addr + total));
+    if (n < 0) {
+      if (errno == EINTR) continue;
+      saved_errno = errno;
+      break;
+    }
+    if (n == 0) {
+      saved_errno = EIO;
+      break;
+    }
+    total += (size_t)n;
+  }
+
+  close(fd);
+  if (total > 0) return (ssize_t)total;
+  errno = saved_errno ? saved_errno : EIO;
+  return -1;
+}
+
+static ssize_t read_proc_ptrace(int pid, uintptr_t remote_addr, void *buf, size_t len) {
+  if (len == 0) return 0;
+
+  const size_t word_size = sizeof(long);
+  uint8_t *out = buf;
+  size_t total = 0;
+  int saved_errno = 0;
+  while (total < len) {
+    uintptr_t cur = remote_addr + total;
+    size_t offset = cur & (word_size - 1);
+    uintptr_t aligned = cur & ~(uintptr_t)(word_size - 1);
+
+    errno = 0;
+    long word = ptrace(PTRACE_PEEKDATA, pid, (void *)aligned, NULL);
+    if (word == -1 && errno != 0) {
+      saved_errno = errno;
+      break;
+    }
+
+    size_t chunk = word_size - offset;
+    if (chunk > len - total) chunk = len - total;
+    memcpy(out + total, (uint8_t *)&word + offset, chunk);
+    total += chunk;
+  }
+
+  if (total > 0) return (ssize_t)total;
+  errno = saved_errno ? saved_errno : EIO;
+  return -1;
+}
+
+static ssize_t write_proc_ptrace(int pid, uintptr_t remote_addr, const void *buf, size_t len) {
+  if (len == 0) return 0;
+
+  const size_t word_size = sizeof(long);
+  const uint8_t *in = buf;
+  size_t total = 0;
+  int saved_errno = 0;
+  while (total < len) {
+    uintptr_t cur = remote_addr + total;
+    size_t offset = cur & (word_size - 1);
+    uintptr_t aligned = cur & ~(uintptr_t)(word_size - 1);
+    size_t chunk = word_size - offset;
+    if (chunk > len - total) chunk = len - total;
+
+    uint8_t word_bytes[sizeof(long)] = { 0 };
+    if (offset != 0 || chunk < word_size) {
+      errno = 0;
+      long existing = ptrace(PTRACE_PEEKDATA, pid, (void *)aligned, NULL);
+      if (existing == -1 && errno != 0) {
+        saved_errno = errno;
+        break;
+      }
+      memcpy(word_bytes, &existing, word_size);
+    }
+
+    memcpy(word_bytes + offset, in + total, chunk);
+    long word = 0;
+    memcpy(&word, word_bytes, word_size);
+    if (ptrace(PTRACE_POKEDATA, pid, (void *)aligned, (void *)(uintptr_t)word) == -1) {
+      saved_errno = errno;
+      break;
+    }
+    total += chunk;
+  }
+
+  if (total > 0) return (ssize_t)total;
+  errno = saved_errno ? saved_errno : EIO;
+  return -1;
+}
+
 ssize_t write_proc(int pid, uintptr_t remote_addr, const void *buf, size_t len) {
+  if (len == 0) return 0;
+
   LOGV("write to remote addr %" PRIxPTR " size %zu", remote_addr, len);
 
-  struct iovec local = {
-    .iov_base = (void *)buf,
-    .iov_len = len
-  };
-
-  struct iovec remote = {
-    .iov_base = (void *)remote_addr,
-    .iov_len = len
-  };
-
-  ssize_t l = process_vm_writev(pid, &local, 1, &remote, 1, 0);
-  if (l == -1) PLOGE("process_vm_writev");
-  else if ((size_t)l != len) LOGW("not fully written: %zu, excepted %zu", l, len);
+  ssize_t l = -1;
+  struct iovec local = { .iov_base = (void *)buf, .iov_len = len };
+  struct iovec remote = { .iov_base = (void *)remote_addr, .iov_len = len };
+  l = process_vm_writev(pid, &local, 1, &remote, 1, 0);
+  if (l == -1) {
+    l = write_proc_mem(pid, remote_addr, buf, len);
+    if (l == -1) l = write_proc_ptrace(pid, remote_addr, buf, len);
+    if (l == -1) PLOGE("write_proc fallback to addr %" PRIxPTR, remote_addr);
+  }
+  if (l != -1 && (size_t)l != len) LOGW("not fully written: %zd, expected %zu", l, len);
 
   return l;
 }
 
 ssize_t read_proc(int pid, uintptr_t remote_addr, void *buf, size_t len) {
-  struct iovec local = {
-    .iov_base = (void *)buf,
-    .iov_len = len
-  };
+  if (len == 0) return 0;
 
-  struct iovec remote = {
-    .iov_base = (void *)remote_addr,
-    .iov_len = len
-  };
-
-  ssize_t l = process_vm_readv(pid, &local, 1, &remote, 1, 0);
-  if (l == -1) PLOGE("process_vm_readv");
-  else if ((size_t)l != len) LOGW("not fully read: %zu, excepted %zu", l, len);
+  ssize_t l = -1;
+  struct iovec local = { .iov_base = buf, .iov_len = len };
+  struct iovec remote = { .iov_base = (void *)remote_addr, .iov_len = len };
+  l = process_vm_readv(pid, &local, 1, &remote, 1, 0);
+  if (l == -1) {
+    l = read_proc_mem(pid, remote_addr, buf, len);
+    if (l == -1) l = read_proc_ptrace(pid, remote_addr, buf, len);
+    if (l == -1) PLOGE("read_proc fallback from addr %" PRIxPTR, remote_addr);
+  }
+  if (l != -1 && (size_t)l != len) LOGW("not fully read: %zd, expected %zu", l, len);
 
   return l;
 }
@@ -259,6 +390,7 @@ uintptr_t remote_call(int pid, struct user_regs_struct *regs, uintptr_t func_add
       write_proc(pid, (uintptr_t)regs->REG_SP, &args[8], remain);
     }
 
+    regs->pstate &= ~(3ULL << 10);
     regs->regs[30] = return_addr;
     regs->REG_IP = func_addr;
   #elif defined(__arm__)
@@ -276,6 +408,8 @@ uintptr_t remote_call(int pid, struct user_regs_struct *regs, uintptr_t func_add
     regs->uregs[14] = return_addr;
     regs->REG_IP = func_addr;
 
+    /* INFO: Clear CPSR IT block state so a function entry is not skipped. */
+    regs->uregs[16] &= ~0x0600fc00lu;
     unsigned long CPSR_T_MASK = 1lu << 5;
 
     if ((regs->REG_IP & 1) != 0) {
@@ -302,20 +436,18 @@ uintptr_t remote_call(int pid, struct user_regs_struct *regs, uintptr_t func_add
     return 0;
   }
 
-  if (WSTOPSIG(status) == SIGSEGV) {
-    if ((uintptr_t)regs->REG_IP != return_addr) {
-      LOGE("wrong return addr %p", (void *) regs->REG_IP);
+  #if defined(__arm__)
+    bool at_return = (((uintptr_t)regs->REG_IP & ~1u) == (return_addr & ~1u));
+  #else
+    bool at_return = ((uintptr_t)regs->REG_IP == return_addr);
+  #endif
 
-      return 0;
-    }
+  if (WIFSTOPPED(status) && at_return) return regs->REG_RET;
 
-    return regs->REG_RET;
-  } else {
-    char status_str[64];
-    parse_status(status, status_str, sizeof(status_str));
-
-    LOGE("stopped by other reason %s at addr %p", status_str, (void *)regs->REG_IP);
-  }
+  char status_str[64];
+  parse_status(status, status_str, sizeof(status_str));
+  LOGE("remote call stopped unexpectedly: %s at addr %p (expected %p)",
+       status_str, (void *)regs->REG_IP, (void *)return_addr);
 
   return 0;
 }
