@@ -197,7 +197,7 @@ static bool resolve_symbol_in_elf_bytes(const uint8_t *base, size_t size, const 
   if (!base || size < sizeof(ElfW(Ehdr))) return false;
 
   const ElfW(Ehdr) *ehdr = (const ElfW(Ehdr) *)base;
-  const unsigned char expected_class = __LP64__ ? ELFCLASS64 : ELFCLASS32;
+  const unsigned char expected_class = (sizeof(void *) == 8) ? ELFCLASS64 : ELFCLASS32;
   if (memcmp(ehdr->e_ident, ELFMAG, SELFMAG) != 0 ||
       ehdr->e_ident[EI_CLASS] != expected_class ||
       ehdr->e_ident[EI_DATA] != ELFDATA2LSB ||
